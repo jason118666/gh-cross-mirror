@@ -522,6 +522,135 @@ class IncrementalTests(unittest.TestCase):
             request.assert_not_called()
 
 
+class GitLabTests(unittest.TestCase):
+    def setUp(self):
+        self.variables = {
+            "GH_OWNER": "alice", "GH_PAT": "github-secret", "SYNC_FORKS": "true",
+            "GL_NAMESPACE": "backup", "GL_TOKEN": "gitlab-secret", "DRY_RUN": "false",
+            "SOURCE_WINS_REPOS": "own",
+        }
+        self.repos = [
+            {"id": index, "name": name, "owner": {"login": "alice"}, "fork": name == "fork",
+             "default_branch": "main", "private": False, "pushed_at": "first"}
+            for index, name in enumerate(("fork", "own"))
+        ]
+        self.projects = {
+            repo["name"]: {
+                "id": repo["id"] + 100, "path_with_namespace": "backup/" + repo["name"],
+                "description": f"{mirror.MARKER}https://github.com/alice/{repo['name']}",
+                "visibility": "public",
+            } for repo in self.repos
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            self.state = mirror.SyncState("alice", "backup", branch=mirror.GITLAB_STATE_BRANCH)
+        self.conflict = True
+        self.events = []
+
+    def execute(self):
+        def request(api, path, method="GET", data=None):
+            self.events.append((api.base, path, method, data))
+            if path == "/user":
+                return {"login": "alice"} if "github" in api.base else {"username": "backup"}
+            if path == "/repos/alice/fork/merge-upstream" and method == "POST":
+                self.assertEqual(data, {"branch": "main"})
+                if self.conflict:
+                    raise mirror.APIError(method, 409)
+                return {"merge_type": "merge"}
+            if path == "/repos/alice/fork" and method == "GET":
+                return {**self.repos[0], "pushed_at": "merged"}
+            if path.startswith("/projects/backup%2F") and method == "GET":
+                return self.projects[path.split("%2F")[1]]
+            if path == "/projects" and method == "POST":
+                name = data["path"]
+                self.projects[name] = {
+                    "id": 200, "path_with_namespace": "backup/" + name,
+                    "description": data["description"], "visibility": data["visibility"],
+                }
+                return self.projects[name]
+            self.fail(f"Unexpected request: {api.base} {method} {path}")
+
+        def pages(api, path):
+            if "github" in api.base:
+                return iter(self.repos)
+            self.assertEqual(path, "/projects?owned=true")
+            return iter(self.projects.values())
+
+        def backup(source, target, env, source_wins):
+            self.assertFalse(source_wins)
+            self.assertEqual(env["DESTINATION_HOST"], "gitlab.com")
+            self.events.append((source, target, "push", None))
+            return "已同步"
+
+        with patch.dict(os.environ, self.variables, clear=True), patch.object(
+            mirror, "SyncState", return_value=self.state
+        ) as state, patch.object(mirror.API, "request", request), patch.object(
+            mirror.API, "pages", pages
+        ), patch.object(mirror, "git"), patch.object(
+            mirror, "sync_repo", side_effect=backup
+        ), patch.object(mirror.time, "sleep"), patch("sys.stdout", new=io.StringIO()) as output:
+            code = mirror.run(gitlab=True)
+            state.assert_called_once_with("alice", "backup", branch="mirror-state-gitlab")
+            return code, output.getvalue()
+
+    def test_conflict_warns_and_other_projects_sync_then_fork_retries(self):
+        self.variables["GITHUB_ACTIONS"] = "true"
+        code, output = self.execute()
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::fork", output)
+        self.assertIn("上游冲突待解决 1", output)
+        self.assertTrue(self.state.data["repos"]["0"]["pending"])
+        self.assertEqual([event[1] for event in self.events if event[2] == "push"],
+                         ["https://gitlab.com/backup/own.git"])
+        self.events.clear()
+        self.conflict = False
+        self.assertEqual(self.execute()[0], 0)
+        self.assertLess(next(i for i, event in enumerate(self.events) if event[2] == "POST"),
+                        next(i for i, event in enumerate(self.events) if event[2] == "push"))
+        self.assertEqual([event[1] for event in self.events if event[2] == "push"],
+                         ["https://gitlab.com/backup/fork.git"])
+        self.assertFalse(self.state.data["repos"]["0"]["pending"])
+
+    def test_preview_writes_nothing_then_missing_private_project_is_created(self):
+        self.repos = self.repos[1:]
+        self.repos[0]["private"] = True
+        self.projects.clear()
+        self.variables.update(DRY_RUN="true", INCLUDE_PRIVATE="true")
+        self.assertEqual(self.execute()[0], 0)
+        self.assertEqual(self.state.data["repos"], {})
+        self.assertTrue(all(event[2] == "GET" for event in self.events))
+        self.variables["DRY_RUN"] = "false"
+        self.assertEqual(self.execute()[0], 0)
+        create = next(event[3] for event in self.events if event[2] == "POST")
+        self.assertEqual(create["visibility"], "private")
+        self.assertFalse(create["initialize_with_readme"])
+        self.assertEqual(self.events[-1][2], "push")
+
+    def test_existing_projects_require_expected_path_marker_and_visibility(self):
+        self.repos = self.repos[1:]
+        original = self.projects["own"]
+        for changed in ({"description": None}, {"visibility": "internal"},
+                        {"visibility": "private"}):
+            with self.subTest(changed=changed):
+                self.projects["own"] = {**original, **changed}
+                self.assertEqual(self.execute()[0], 1)
+                self.assertTrue(all(event[2] == "GET" for event in self.events))
+        self.projects["own"] = {**original, "path_with_namespace": "other/own"}
+        with patch.object(mirror.API, "request", return_value=self.projects["own"]):
+            with self.assertRaisesRegex(RuntimeError, "项目路径不匹配"):
+                mirror.get_gitlab_target(mirror.API("https://gitlab.com/api/v4", ""), "backup", "own")
+
+    def test_control_repository_push_excludes_gitlab_progress_and_skips_pipelines(self):
+        source = "https://github.com/alice/control.git"
+        target = "https://gitlab.com/backup/control.git"
+        with patch.object(mirror, "refs", side_effect=[
+            {"refs/heads/main": "a", "refs/heads/mirror-state-gitlab": "b"}, {}
+        ]), patch.object(mirror, "git") as git:
+            mirror.sync_repo(source, target, {"GITHUB_REPOSITORY": "alice/control"})
+        push = git.call_args.args[0][2:]
+        self.assertEqual(push, ["push", "--atomic", "-o", "ci.no_pipeline", target,
+                                "refs/heads/main:refs/heads/main"])
+
+
 class ForkAPITests(unittest.TestCase):
     def setUp(self):
         self.gh = mirror.API("https://api.github.com", "secret")

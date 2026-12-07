@@ -1,8 +1,18 @@
-# GitHub → GitCode 自动备份
+# GitHub 跨平台自动备份
 
 通过 GitHub Actions 每 6 小时扫描个人仓库（包含 fork），在 GitCode 自动创建同名仓库并同步分支、标签和 LFS 对象。fork 会先同步上游默认分支，再备份到 GitCode。
 
 使用 Actions 主动推送，不开启 GitCode 原生 Pull 镜像。整个账号只需部署这一份工作流，电脑无需开机。
+
+## GitLab 备份
+
+**Mirror to GitLab** 支持 GitLab.com 个人命名空间。它与 GitCode 工作流单独启用、错峰执行，进度保存在 `mirror-state-gitlab` 分支。
+
+1. 在控制仓库设置 Secret `GL_TOKEN`，使用有 `api` 权限的 GitLab 个人令牌。将 Variables 中的 `GL_NAMESPACE` 设为该令牌所属的用户名。GitHub 继续使用下文的 `GH_PAT`。
+2. 已有 GitLab 项目须确认它确实备份同一个 GitHub 仓库、可见性一致，再将其项目描述完整设为 `Managed by gh-cross-mirror: https://github.com/用户名/仓库名`。同名项目没有匹配的描述时会拒绝推送。
+3. 在 Actions 中选 **Mirror to GitLab**，使用默认的仅预览运行核对项目和建仓计划。再取消仅预览实际同步，核对分支和标签后，将 `ENABLE_GITLAB_SYNC` 设为 `true`，每 6 小时运行。
+
+可用 `GL_REPO_ALLOWLIST` 和 `GL_REPO_EXCLUDE` 限制 GitLab 同步范围，项目名用英文逗号分隔。私有仓库默认跳过，可用 `GL_INCLUDE_PRIVATE=true` 纳入。上游冲突只暂停该 fork，摘要会标记待处理，下轮重试。GitLab 分支分叉或同名标签不一致则报错并保留原引用。
 
 ## 1. 配置
 

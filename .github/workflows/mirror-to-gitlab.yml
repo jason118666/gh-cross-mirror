@@ -1,0 +1,49 @@
+name: Mirror to GitLab
+
+on:
+  schedule:
+    - cron: "47 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅预览（不更新 fork、不建仓、不推送）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  # 两套流程通过同一组锁避免同时写入 GitHub fork。
+  group: mirror-to-gitcode
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_GITLAB_SYNC == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Run offline checks
+        run: python -m unittest discover -s tests -v
+      - name: Scan and sync repositories
+        env:
+          GH_OWNER: ${{ vars.GH_OWNER || github.repository_owner }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          SYNC_FORKS: 'true'
+          GL_TOKEN: ${{ secrets.GL_TOKEN }}
+          GL_NAMESPACE: ${{ vars.GL_NAMESPACE }}
+          INCLUDE_PRIVATE: ${{ vars.GL_INCLUDE_PRIVATE || 'false' }}
+          REPO_ALLOWLIST: ${{ vars.GL_REPO_ALLOWLIST }}
+          REPO_EXCLUDE: ${{ vars.GL_REPO_EXCLUDE }}
+          MAX_NEW_REPOS: ${{ vars.MAX_NEW_REPOS || '10' }}
+          MAX_SYNC_REPOS: ${{ vars.MAX_SYNC_REPOS || '200' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+        run: python scripts/mirror_to_gitcode.py --gitlab
